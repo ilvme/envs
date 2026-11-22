@@ -1,0 +1,160 @@
+name: envs
+
+# 个人常用中间件开发环境。所有值来自 .env，端口默认只绑 127.0.0.1。
+# 起子集：docker compose up -d mysql redis      全起：make up
+
+x-common: &common
+  restart: unless-stopped
+  networks: [envnet]
+
+services:
+  mysql:
+    <<: *common
+    image: mysql:${MYSQL_VERSION}
+    container_name: envs-mysql
+    environment:
+      TZ: ${TZ}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+    ports:
+      - "${MYSQL_BIND_IP}:${MYSQL_PORT}:3306"
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+      - ./conf/mysql/dev.cnf:/etc/mysql/conf.d/dev.cnf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  postgres:
+    <<: *common
+    image: postgres:${POSTGRES_VERSION}
+    container_name: envs-postgres
+    environment:
+      TZ: ${TZ}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${POSTGRES_BIND_IP}:${POSTGRES_PORT}:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Gitea 专用数据库，和上面的 postgres 完全隔离（独立进程、独立数据卷、独立端口）。
+  # 升级 Gitea 大版本前只需 dump 这一个实例。
+  gitea-db:
+    <<: *common
+    image: postgres:${GITEA_DB_VERSION}
+    container_name: envs-gitea-db
+    environment:
+      TZ: ${TZ}
+      POSTGRES_USER: ${GITEA_DB_USER}
+      POSTGRES_PASSWORD: ${GITEA_DB_PASSWORD}
+      POSTGRES_DB: ${GITEA_DB_NAME}
+    ports:
+      - "${GITEA_DB_BIND_IP}:${GITEA_DB_PORT}:5432"
+    volumes:
+      - ./data/gitea-db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  oracle:
+    <<: *common
+    image: gvenzl/oracle-free:${ORACLE_VERSION}
+    container_name: envs-oracle
+    # faststart 变体省掉首次建库等待；/dev/shm 需显式给够，Oracle 不用 swap
+    shm_size: 1g
+    environment:
+      TZ: ${TZ}
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD}
+    ports:
+      - "${ORACLE_BIND_IP}:${ORACLE_PORT}:1521"
+    volumes:
+      # Oracle 是唯一用 named volume 的服务：首次挂载空卷时 Docker 会把镜像里的
+      # oradata 复制进卷，bind mount 没有这个机制，空目录直接盖掉种子数据文件，
+      # 实例挂载控制文件失败 → ORA-00205 反复重启。
+      - oracle-data:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  redis:
+    <<: *common
+    image: redis:${REDIS_VERSION}
+    container_name: envs-redis
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    environment:
+      TZ: ${TZ}
+    ports:
+      - "${REDIS_BIND_IP}:${REDIS_PORT}:6379"
+    volumes:
+      - ./data/redis:/data
+      - ./conf/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  gitea:
+    <<: *common
+    image: gitea/gitea:${GITEA_VERSION}
+    container_name: envs-gitea
+    depends_on:
+      gitea-db:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ}
+      USER_UID: "1000"
+      USER_GID: "1000"
+      GITEA__database__DB_TYPE: postgres
+      GITEA__database__HOST: gitea-db:5432
+      GITEA__database__NAME: ${GITEA_DB_NAME}
+      GITEA__database__USER: ${GITEA_DB_USER}
+      GITEA__database__PASSWD: ${GITEA_DB_PASSWORD}
+      GITEA__server__DOMAIN: ${GITEA_DOMAIN}
+      GITEA__server__ROOT_URL: "http://${GITEA_DOMAIN}:${GITEA_HTTP_PORT}/"
+      GITEA__server__HTTP_PORT: "3000"
+      # SSH_DOMAIN/SSH_PORT 只影响页面上展示的 clone 地址；
+      # 容器内 sshd 固定监听 2222（rootless 镜像的非特权端口），由 ports 映射出去。
+      GITEA__server__SSH_DOMAIN: ${GITEA_DOMAIN}
+      GITEA__server__SSH_PORT: ${GITEA_SSH_PORT}
+      GITEA__server__SSH_LISTEN_PORT: "2222"
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__repository__DEFAULT_BRANCH: main
+    ports:
+      - "${GITEA_BIND_IP}:${GITEA_HTTP_PORT}:3000"
+      - "${GITEA_BIND_IP}:${GITEA_SSH_PORT}:2222"
+    volumes:
+      - ./data/gitea:/var/lib/gitea
+      - ./data/gitea-config:/etc/gitea
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/healthz || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+networks:
+  envnet:
+    driver: bridge
+
+volumes:
+  # docker volume ls 里叫 envs_oracle-data，数据不在 ./data 下
+  oracle-data:

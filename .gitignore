@@ -1,0 +1,13 @@
+# 本地开发密码，不入库
+.env
+
+# 本地笔记（内含从 .env 抄来的明文密码），不入库
+DEV-NOTES.md
+
+# 所有持久化数据
+data/
+
+# make backup 产物
+backup/
+
+.DS_Store
