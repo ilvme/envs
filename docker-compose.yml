@@ -4,7 +4,8 @@ name: envs
 # 起子集：docker compose up -d mysql redis      全起：make up
 
 x-common: &common
-  restart: unless-stopped
+  # no = 开 OrbStack / Docker 时不自动拉起，一律靠 make up 手动起（省下 Oracle 2GB 常驻内存）
+  restart: "no"
   networks: [envnet]
 
 services:
