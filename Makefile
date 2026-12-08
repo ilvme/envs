@@ -2,12 +2,12 @@
 DC := docker compose
 -include .env
 
-.PHONY: help up down stop restart pull ps logs sh mysql psql gitea-psql redis-cli sqlplus gitea-admin reset backup
+.PHONY: help up down stop restart pull ps logs sh mysql psql gitea-psql redis-cli sqlplus gitea-admin gitlab-status gitlab-reconfigure gitlab-psql gitlab-console gitlab-backup reset backup
 
 help: ## 列出可用命令
-	@grep -hE '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-14s %s\n", $$1, $$2}'
+	@grep -hE '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-18s %s\n", $$1, $$2}'
 	@echo ''
-	@echo '  变量: SVC=<服务名>  可选 mysql|postgres|gitea-db|oracle|redis|gitea'
+	@echo '  变量: SVC=<服务名>  可选 mysql|postgres|gitea-db|oracle|redis|gitea|gitlab'
 
 up: ## 启动全部服务，或 make up SVC=gitea 只起一个（含依赖）
 	$(DC) up -d $(SVC)
@@ -55,19 +55,54 @@ gitea-admin: ## 创建 Gitea 管理员账号（幂等，已存在则报错跳过
 		--email '$(GITEA_ADMIN_EMAIL)' \
 		--admin --must-change-password=false || echo '账号可能已存在，跳过'
 
+# ---------- GitLab ----------
+# GitLab 是 Omnibus 单容器，PG/Redis/nginx 都在容器内，所以这些命令全部要 exec 进去。
+
+gitlab-status: ## GitLab 内部服务状态（比 docker ps 准，reconfigure 失败在这能看出来）
+	$(DC) exec gitlab gitlab-ctl status
+
+gitlab-reconfigure: ## 手改卷里的 /etc/gitlab/gitlab.rb 后触发；改 compose 的 GITLAB_OMNIBUS_CONFIG 得 up -d 重建，这里重读的是旧 env
+	$(DC) exec gitlab gitlab-ctl reconfigure
+
+gitlab-psql: ## GitLab 自带 PG 命令行（库名固定 gitlabhq_production）
+	$(DC) exec gitlab /opt/gitlab/bin/gitlab-psql -d gitlabhq_production
+
+gitlab-console: ## gitlab-rails console，改应用层配置比直接动 DB 安全
+	$(DC) exec gitlab gitlab-rails console
+
+# gitlab-backup 明确不含 gitlab-secrets.json（执行时会提示），丢了它备份 tar 无法恢复；
+# 而它在 named volume envs_gitlab-config 里，make reset / docker volume rm 一下就没了，
+# 所以这里连 secrets 和 gitlab.rb 一起拷出到 backup/。
+gitlab-backup: ## GitLab 官方备份 + 密钥备份，产物拷进 backup/
+	@mkdir -p backup
+	@ts=$$(date +%Y%m%d-%H%M%S); \
+	$(DC) exec -T gitlab gitlab-backup create STRATEGY=copy; \
+	f=$$($(DC) exec -T gitlab sh -c 'ls -t /var/opt/gitlab/backups/*.tar | head -1'); \
+	$(DC) cp gitlab:"$$f" backup/gitlab-$$ts.tar; \
+	$(DC) cp gitlab:/etc/gitlab/gitlab-secrets.json backup/gitlab-secrets-$$ts.json; \
+	$(DC) cp gitlab:/etc/gitlab/gitlab.rb backup/gitlab.rb-$$ts; \
+	ls -lh backup/gitlab-$$ts.tar backup/gitlab-secrets-$$ts.json
+
 reset: ## 清空某服务的数据并重建，make reset SVC=mysql
 	@test -n '$(SVC)' || { echo '用法: make reset SVC=mysql'; exit 1; }
 	@case '$(SVC)' in \
 		gitea) dirs='data/gitea data/gitea-config';; \
-		oracle) dirs='';; \
+		oracle|gitlab) dirs='';; \
 		*) dirs='data/$(SVC)';; \
 	esac; \
 	for p in $$dirs; do [ -d "$$p" ] || { echo "未找到数据目录: $$p"; exit 1; }; done; \
-	if [ '$(SVC)' = 'oracle' ]; then echo '  envs_oracle-data (named volume)'; else echo '将删除以下目录:'; du -sh $$dirs; fi; \
+	case '$(SVC)' in \
+		oracle) echo '  envs_oracle-data (named volume)';; \
+		gitlab) echo '  envs_gitlab-config / envs_gitlab-logs / envs_gitlab-data (named volume)';; \
+		*) echo '将删除以下目录:'; du -sh $$dirs;; \
+	esac; \
 	printf '确认删除? [y/N] '; read ans; [ "$$ans" = 'y' ] || { echo '已取消'; exit 1; }; \
 	$(DC) stop $(SVC) >/dev/null; \
 	if [ -n "$$dirs" ]; then rm -rf $$dirs; fi; \
-	if [ '$(SVC)' = 'oracle' ]; then docker volume rm envs_oracle-data >/dev/null 2>&1 || true; fi; \
+	case '$(SVC)' in \
+		oracle) docker volume rm envs_oracle-data >/dev/null 2>&1 || true;; \
+		gitlab) docker volume rm envs_gitlab-config envs_gitlab-logs envs_gitlab-data >/dev/null 2>&1 || true;; \
+	esac; \
 	$(DC) up -d $(SVC)
 
 backup: ## 备份 Gitea（数据库 dump + 仓库/LFS 目录）

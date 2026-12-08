@@ -5,6 +5,7 @@ name: envs
 
 x-common: &common
   # no = 开 OrbStack / Docker 时不自动拉起，一律靠 make up 手动起（省下 Oracle 2GB 常驻内存）
+  # 例外见下面 gitlab 的 restart: unless-stopped
   restart: "no"
   networks: [envnet]
 
@@ -152,10 +153,72 @@ services:
       retries: 10
       start_period: 30s
 
+  # Omnibus 单容器：PG/Redis/Nginx/Puma/Sidekiq/Gitaly 全在容器内跑（容器内 runit 监管），
+  # 所以既不接 gitea-db 也不接 postgres/redis——接外部 PG 要改 gitlab.rb 的 db_settings
+  # 并给 superuser + pg_trgm/btree_gist/amcheck 扩展，收益为零。
+  # 这是继 oracle 之后第二个"数据不在 ./data"的服务，原因见 volumes 注释。
+  gitlab:
+    <<: *common
+    # 覆盖锚点的 "no"：GitLab 要开机自启。用 unless-stopped 而不是 always——
+    # 手动 docker stop 之后，下次 dockerd 启动不会又把它拽起来。
+    # 改这个值不需要重建容器，已存在的用 docker update --restart=unless-stopped envs-gitlab
+    restart: unless-stopped
+    image: gitlab/gitlab-ce:${GITLAB_VERSION}
+    container_name: envs-gitlab
+    # 文档口径：hostname 与 external_url 的 host 保持一致
+    hostname: ${GITLAB_DOMAIN}
+    # 容器内 PG 用 /dev/shm，给小了 reconfigure 会失败
+    shm_size: 256m
+    mem_limit: ${GITLAB_MEM_LIMIT}
+    environment:
+      TZ: ${TZ}
+      # 这段 Ruby 在每次 reconfigure 时被 eval（镜像里 /assets/gitlab.rb:35）。但它是容器的
+      # environment，改完必须 docker compose up -d gitlab 重建才换值——gitlab-ctl reconfigure
+      # 重读的是旧 env，白跑一次。注意 eval 排在 from_file("/etc/gitlab/gitlab.rb") 之前，
+      # 同名键如果在卷里的 gitlab.rb 中取消注释，是文件赢，不是这里赢。
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://${GITLAB_DOMAIN}:${GITLAB_HTTP_PORT}'
+        # 宿主把容器 22 映射成 ${GITLAB_SSH_PORT}，不改这行页面给出的 clone 地址就是错的
+        gitlab_rails['gitlab_shell_ssh_port'] = ${GITLAB_SSH_PORT}
+        # 内置 root 密码，省得去抢 /etc/gitlab/initial_root_password 那个 24 小时自动删除的文件
+        gitlab_rails['initial_root_password'] = '${GITLAB_ROOT_PASSWORD}'
+        # 15.8GB 共享池里默认值起不来：puma 按 CPU 算 worker，一个就够；内置 Prometheus 纯占内存。
+        # 键名必须是 worker_processes——写成 puma['workers'] 不会报错，只是被当成无关键静默忽略
+        # （实测那样起的是 8 个 cluster worker）。核对办法：ps -eo args | grep 'puma: cluster worker'
+        puma['worker_processes'] = 1
+        sidekiq['concurrency'] = 5
+        prometheus_monitoring['enable'] = false
+    ports:
+      # external_url 端口 = 容器内 nginx 监听端口 = 宿主端口，三者必须一致，
+      # 否则重定向和 Webhook 回调会指向错误地址
+      - "${GITLAB_BIND_IP}:${GITLAB_HTTP_PORT}:${GITLAB_HTTP_PORT}"
+      - "${GITLAB_BIND_IP}:${GITLAB_SSH_PORT}:22"
+    volumes:
+      # 全部 named volume，不放 ./data：实测本机 Windows 路径的 bind mount 走 9p，
+      # 4K+fsync 只有 9.4MB/s（同一 daemon 里 named volume 是 537MB/s，差 57 倍）。
+      # Gitaly 和内置 PG 都是 fsync 密集型，9p 上 git push 会卡到秒级；GitLab 官方
+      # 也明确反对给 Gitaly 用 NFS 类文件系统。代价：卷不在 ./data 里，看不到也不能
+      # 直接 rm，删数据走 make reset SVC=gitlab；docker volume inspect envs_gitlab-data
+      - gitlab-config:/etc/gitlab
+      - gitlab-logs:/var/log/gitlab
+      - gitlab-data:/var/opt/gitlab
+    healthcheck:
+      # 首启要建库 + 跑完整 migration，实测数分钟，start_period 给足
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${GITLAB_HTTP_PORT}/-/readiness || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 300s
+
 networks:
   envnet:
     driver: bridge
 
 volumes:
-  # docker volume ls 里叫 envs_oracle-data，数据不在 ./data 下
+  # 这两个的数据都不在 ./data，而在 Docker Desktop 的 ext4 卷里（原因见上面注释）
+  # docker volume ls 里叫 envs_oracle-data / envs_gitlab-*
   oracle-data:
+  gitlab-config:
+  gitlab-logs:
+  gitlab-data:
+
