@@ -18,22 +18,26 @@ make gitea-admin          # 建 Gitea 管理员（首次必需，见下文）
 
 2026-11-22 全部跑通：六个容器 `healthy`；MySQL 8.4.13 / PostgreSQL 18.7(aarch64) / Oracle 26ai Free / Redis 8.8 逐个真连查过；Gitea 管理员 `kangjia` 已建，SSH 走 2222 完成过一次真实 push + HTTP clone 验证（探针仓库和密钥已删）。
 
+2026-11-23 换成非标准宿主端口（33060 / 54320 / 15210 / 63790 / 5888）、给 Redis 加上密码、关掉容器随 Docker 自启。四个库的凭据已用 `ALTER USER` 落库（数据保留，未 reset），新密码逐个真连验证过。
+
 ## 服务与连接串
 
 | 服务 | 容器 | 地址 | 账号 |
 |---|---|---|---|
-| MySQL | `envs-mysql` | `127.0.0.1:3306` | `root` / `$MYSQL_ROOT_PASSWORD`，业务库 `dev` |
-| PostgreSQL | `envs-postgres` | `127.0.0.1:5432` | `postgres` / `$POSTGRES_PASSWORD`，库 `dev` |
+| MySQL | `envs-mysql` | `127.0.0.1:33060` | `root` / `$MYSQL_ROOT_PASSWORD`，业务库 `dev` |
+| PostgreSQL | `envs-postgres` | `127.0.0.1:54320` | `postgres` / `$POSTGRES_PASSWORD`，库 `dev` |
 | PostgreSQL（Gitea 专用） | `envs-gitea-db` | `127.0.0.1:5433` | `gitea` / `$GITEA_DB_PASSWORD` |
-| Oracle 26ai Free | `envs-oracle` | `127.0.0.1:1521` | 见下；**数据在 named volume `envs_oracle-data`，不在 `./data`** |
-| Redis | `envs-redis` | `127.0.0.1:6379` | 无密码 |
+| Oracle 26ai Free | `envs-oracle` | `127.0.0.1:15210` | 见下；**数据在 named volume `envs_oracle-data`，不在 `./data`** |
+| Redis | `envs-redis` | `127.0.0.1:63790` | `default` 用户 / `$REDIS_PASSWORD`（只填密码，不填用户名） |
 | Gitea | `envs-gitea` | http://localhost:5888 | `$GITEA_ADMIN_USER` |
 
 ```
 # Oracle：容器自带两个 PDB 概念，业务默认连 FREEPDB1
-sys / $ORACLE_PASSWORD      @//localhost:1521/FREE   (as sysdba)
-system / $ORACLE_PASSWORD   @//localhost:1521/FREEPDB1
+sys / $ORACLE_PASSWORD      @//localhost:15210/FREE   (as sysdba)
+system / $ORACLE_PASSWORD   @//localhost:15210/FREEPDB1
 ```
+
+宿主端口全部是非标准的 3xxxx/5xxxx/6xxxx/15xxx，容器内端口不变（3306 / 5432 / 1521 / 6379），所以 `make mysql`、`make psql` 这类进容器的命令不用改。
 
 Gitea 用的是**独立的 Postgres 容器**（`gitea-db`），和你自己项目用的 `postgres` 完全隔离：独立进程、独立数据目录 `data/gitea-db`、独立宿主端口 5433。升级或迁移 Gitea 时只需要 dump 这一个库。
 
@@ -66,8 +70,8 @@ HTTP 方式走 `http://localhost:5888/kangjia/repo.git` + 账号密码。
 
 ## 配置改在哪里
 
-- **`.env`**：镜像版本、宿主端口、密码。改完 `make down && make up`。
-- **`conf/`**：`mysql/dev.cnf`、`redis/redis.conf`。
+- **`.env`**：镜像版本、宿主端口、密码。改端口 `make up` 重建容器即可；**改密码只改这里不生效**，已初始化的库要进容器 `ALTER USER`（或 `make reset` 清空重来，会删数据）。
+- **`conf/`**：`mysql/dev.cnf`、`redis/redis.conf`。Redis 的密码**不写在 `redis.conf` 里**（那文件入库），由 compose 用 `--requirepass` 从 `.env` 传进去。
 - **Gitea**：compose 里的 `GITEA__section__KEY` 会在**每次启动时**写进 `data/gitea-config/app.ini` 对应项，所以改 env 生效、不用进容器编辑文件；反过来，直接在容器里改 `app.ini` 会被下次启动的 env 覆盖掉。
 
 ## 常用命令
@@ -83,7 +87,7 @@ make backup               # pg_dump gitea 库 + 打包仓库/LFS 目录到 backu
 
 ## 已知边界
 
-- 端口默认只绑 `127.0.0.1`。要让局域网其他设备访问，把 `.env` 里对应的 `*_BIND_IP` 改成 `0.0.0.0`——Redis 无密码，改之前先想清楚。
+- 端口默认只绑 `127.0.0.1`。要让局域网其他设备访问，把 `.env` 里对应的 `*_BIND_IP` 改成 `0.0.0.0`——现在 Redis 也有密码了，但 `123456` 这种强度扛不住公网，只适合本机回环。
 - 实测资源：六个容器常驻内存约 2.7GB（Oracle 2.0GB、MySQL 0.45GB，其余各几十 MB），OrbStack 分配 8GB 有余量。磁盘开销约 11.7GB——镜像 8GB（Oracle 镜像解包 6.1GB）+ Oracle 卷 3.3GB + `./data` 0.34GB。
 - Oracle：`.env` 里 tag 是 `23-slim-faststart`（跟内部版本号 23.26.x），产品实际是 **Oracle AI Database 26ai Free**；已验证镜像 `arch=arm64`，Apple Silicon 原生运行不走 Rosetta。许可仅限开发/测试，不能用于生产。要 11g/12c 那种老版本行为只能换 `platform: linux/amd64` 模拟。
 - `mysql:5.7` 官方没有 arm64 镜像；真有 5.7 需求只能 amd64 模拟，或换 MariaDB。

@@ -42,8 +42,8 @@ psql: ## 开发库 Postgres 命令行
 gitea-psql: ## Gitea 专用库命令行
 	$(DC) exec gitea-db psql -U '$(GITEA_DB_USER)' -d '$(GITEA_DB_NAME)'
 
-redis-cli: ## Redis 命令行
-	$(DC) exec redis redis-cli
+redis-cli: ## Redis 命令行（自动带密码）
+	$(DC) exec redis redis-cli --no-auth-warning -a '$(REDIS_PASSWORD)'
 
 sqlplus: ## Oracle sqlplus（system 账号，连 FREEPDB1）
 	$(DC) exec oracle sqlplus -s 'system/$(ORACLE_PASSWORD)@//localhost:1521/FREEPDB1'
