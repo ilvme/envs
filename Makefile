@@ -2,12 +2,13 @@
 DC := docker compose
 -include .env
 
-.PHONY: help up down stop restart pull ps logs sh mysql psql gitea-psql redis-cli sqlplus gitea-admin reset backup
+.PHONY: help up down stop restart pull ps logs sh mysql psql gitea-psql redis-cli sqlplus gitea-admin mqadmin reset backup
 
 help: ## 列出可用命令
 	@grep -hE '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-14s %s\n", $$1, $$2}'
 	@echo ''
-	@echo '  变量: SVC=<服务名>  可选 mysql|postgres|gitea-db|oracle|redis|gitea'
+	@echo '  变量: SVC=<服务名>  可选 mysql|postgres|gitea-db|oracle|redis|gitea|rocketmq-namesrv|rocketmq-broker'
+	@echo '        ARGS=<参数>   仅 mqadmin 用，如 make mqadmin ARGS="clusterList"'
 
 up: ## 启动全部服务，或 make up SVC=gitea 只起一个（含依赖）
 	$(DC) up -d $(SVC)
@@ -54,6 +55,10 @@ gitea-admin: ## 创建 Gitea 管理员账号（幂等，已存在则报错跳过
 		--password '$(GITEA_ADMIN_PASSWORD)' \
 		--email '$(GITEA_ADMIN_EMAIL)' \
 		--admin --must-change-password=false || echo '账号可能已存在，跳过'
+
+mqadmin: ## RocketMQ 管理工具，make mqadmin ARGS="clusterList"
+	@# 地址来自容器里的 NAMESRV_ADDR，-n 只能跟在子命令后面，所以这里不传
+	$(DC) exec rocketmq-broker sh mqadmin $(ARGS)
 
 reset: ## 清空某服务的数据并重建，make reset SVC=mysql
 	@test -n '$(SVC)' || { echo '用法: make reset SVC=mysql'; exit 1; }
