@@ -12,3 +12,6 @@ backup/
 
 .DS_Store
 /.idea/
+
+# 自启脚本运行日志
+scripts/autostart.log

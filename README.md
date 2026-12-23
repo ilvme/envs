@@ -1,7 +1,8 @@
 # envs — 个人常用中间件开发环境
 
-MySQL / PostgreSQL / Oracle Free / Redis / Gitea / GitLab CE，一个 `docker-compose.yml` 管完。
-所有持久化数据落在 `./data/`（已 gitignore，**Oracle 和 GitLab 除外**，见下文），配置和版本号集中在 `.env`。
+MySQL / PostgreSQL / Oracle Free / Redis / Gitea / GitLab CE / Nexus（Maven 私服），一个 `docker-compose.yml` 管完。
+持久化数据默认落在 `./data/`（已 gitignore），配置和版本号集中在 `.env`。
+**例外：MySQL、Redis、Oracle、GitLab、Nexus 走 named volume，不在 `./data`**——理由见「已知边界」。
 
 ## 快速开始
 
@@ -22,17 +23,30 @@ make gitea-admin          # 建 Gitea 管理员（首次必需，见下文）
 2026-12-08 在这台 Windows 上新增 GitLab CE 19.5.6 并验证通过：容器 `healthy`；`gitlab-ctl status` 十个服务（gitaly / gitlab-kas / gitlab-workhorse / logrotate / nginx / postgresql / puma / redis / sidekiq / sshd）全 `run`；`root` 密码用 `gitlab-rails runner` 的 `valid_password?` 服务端确认为 true；SSH 2224 探测返回 `Permission denied (publickey)`（未挂 key 时的预期结果，说明 git-shell 通）；`gitlab-backup create STRATEGY=copy` 跑通，空实例产物 820K。稳态内存 **2.56 GiB**，三个卷合计约 460 MB（data 458M / config 224K / logs 1.7M）。
 > 这个数字是修完键名之后重测的：原先写 `puma['workers'] = 1` 是个不存在的键，Omnibus 不报错、直接忽略，实际起了 8 个 cluster worker，内存 **3.98 GiB**。正确键名 `puma['worker_processes']`，省了 1.4GB。核对方法：`make sh SVC=gitlab` 后 `ps -eo args | grep 'puma: cluster worker'`。
 
+2026-12-09 补上 MySQL 和 Redis，顺带订正本机 daemon 事实：**Docker Desktop 已不在**，现在是 WSL Ubuntu 里的 docker-ce 29.10.1，data-root `/var/lib/docker` 在 ext4（`/` 盘 1007G / 剩 948G），VM 15.45 GiB 内存 / 8 核。下面「快速开始」和 GitLab 内存预算里提到 Docker Desktop 的句子按这套事实理解，措辞待统一。
+> 验证过：两个容器 `healthy`，数据分别落在 named volume `envs_mysql-data` / `envs_redis-data`（全新库，`MYSQL_DATABASE=dev` 已自动建好）；从 **Windows 侧**（WSL mirrored 网络）`127.0.0.1:33060` 读到 MySQL 握手包（protocol 10 / server 8.4.13），`127.0.0.1:6379` 发 RESP `PING` 收到 `+PONG`，`SET`/`GET` 往返正常，AOF 在卷的 `/data/appendonlydir`。稳态内存 MySQL 426 MiB、Redis 6.3 MiB。
+> `./data/mysql` 是 12-08 那套 Docker Desktop 留下的 datadir（~108MB），原样保留，`make reset SVC=mysql` 也不碰它；要里面的数据就临时挂回去 `mysqldump`。
+
+2026-12-21 新增 Nexus Repository OSS 3.98.6（Maven 私服）并验证：容器 `healthy`，`GET /service/rest/v1/status` 200，数据落在 named volume `envs_nexus-data`（起步 3.9MB），`INSTALL4J_ADD_VM_PARAMS` 把堆压到 1g 后首启 RSS **909 MiB**（默认堆 2703m 会到 ~2GB）。
+> 实测一个必须知道的点：**首启向导没过之前，仓库内容全部 401**——`/repository/maven-public/` 401，用 `/nexus-data/admin.password` 里的初始密码做 Basic Auth 访问 `/service/rest/v1/*` 同样 401，只有 `/` 首页 200。这一步只能在浏览器里做（没有可靠的 REST 旁路），见「Nexus（Maven 私服）」。
+> 拉镜像这两天的真实情况：Clash 开了「允许局域网连接」+ dockerd 代理指向 `172.26.0.1:7897` 之后 WSL 才能出网；`docker.m.daocloud.io` 的 blob CDN 会 TLS 握手超时，已把 daemon 的 `registry-mirrors` 换成 `docker.1ms.run`。这个源的 blob 走 CloudFront，**必须继续走代理**——把它加进 `NO_PROXY` 变直连反而只有 ~50KB/s；走代理时节点好时能到 6.9MB/s，差时不到 1KB/s，510MB 的镜像实际拉了约 20 分钟。
+
+2026-12-21 把 MySQL / Redis 也对局域网开放（`<LAN_IP>:33060` / `:6379`），先加固再放端口：Redis 加 `requirepass`（compose 命令行注入，健康检查同步改成带 `-a`，否则容器一直 `unhealthy`）、MySQL root 从 `123456` 轮换为强口令（进容器 `ALTER USER`，`.env` 同步）。实测从 LAN IP 拿到 MySQL 8.4.13 握手包 + `caching_sha2_password`，Redis `AUTH`→`+OK`、`PING`→`+PONG`；四个容器 healthy，VM 内存约 5.2GB / 15.4GB（Nexus 940MiB、GitLab 3.06GiB）。
+
+> 顺手挖出一个一直存在的坑：`conf/mysql/dev.cnf` **从来没生效过**——容器日志里 `mysql: [Warning] World-writable config file '/etc/mysql/conf.d/dev.cnf' is ignored.`。根因是 9p/drvfs 把挂载文件一律给成 0777，mysqld 见到 world-writable 的配置直接跳过。生效值确实是默认值而非配置值：`innodb_buffer_pool_size=134217728`（128M，不是 256M）、`time_zone=SYSTEM`（不是 `+08:00`）；`character_set_server=utf8mb4` 看着像生效，其实那是 8.0+ 的默认值。要真生效得走 compose 的 `command:` 参数，或把配置文件放进 named volume / 镜像而不是 `/mnt/c`。
+
 ## 服务与连接串
 
 | 服务 | 容器 | 地址 | 账号 |
 |---|---|---|---|
-| MySQL | `envs-mysql` | `127.0.0.1:3306` | `root` / `$MYSQL_ROOT_PASSWORD`，业务库 `dev` |
+| MySQL | `envs-mysql` | `127.0.0.1:33060`（LAN：`<LAN_IP>:33060`） | `root` / `$MYSQL_ROOT_PASSWORD`，业务库 `dev`；**数据在 named volume `envs_mysql-data`，不在 `./data`** |
 | PostgreSQL | `envs-postgres` | `127.0.0.1:5432` | `postgres` / `$POSTGRES_PASSWORD`，库 `dev` |
 | PostgreSQL（Gitea 专用） | `envs-gitea-db` | `127.0.0.1:5433` | `gitea` / `$GITEA_DB_PASSWORD` |
 | Oracle 26ai Free | `envs-oracle` | `127.0.0.1:1521` | 见下；**数据在 named volume `envs_oracle-data`，不在 `./data`** |
-| Redis | `envs-redis` | `127.0.0.1:6379` | 无密码 |
+| Redis | `envs-redis` | `127.0.0.1:6379`（LAN：`<LAN_IP>:6379`） | `requirepass` = `$REDIS_PASSWORD`（`make redis-cli` 已自带 `-a`）；**数据（AOF）在 named volume `envs_redis-data`，不在 `./data`** |
 | Gitea | `envs-gitea` | http://localhost:5888 | `$GITEA_ADMIN_USER` |
 | GitLab CE | `envs-gitlab` | http://localhost:8929 | `root` / `$GITLAB_ROOT_PASSWORD`；SSH 走 2224；**数据在 named volume `envs_gitlab-{config,logs,data}`，不在 `./data`** |
+| Nexus（Maven 私服） | `envs-nexus` | http://localhost:8081（LAN：`http://<LAN_IP>:8081`） | `admin` / 首启随机密码（`make nexus-password`）；**数据在 named volume `envs_nexus-data`，不在 `./data`** |
 
 ```
 # Oracle：容器自带两个 PDB 概念，业务默认连 FREEPDB1
@@ -41,6 +55,27 @@ system / $ORACLE_PASSWORD   @//localhost:1521/FREEPDB1
 ```
 
 Gitea 用的是**独立的 Postgres 容器**（`gitea-db`），和你自己项目用的 `postgres` 完全隔离：独立进程、独立数据目录 `data/gitea-db`、独立宿主端口 5433。升级或迁移 Gitea 时只需要 dump 这一个库。
+
+### 局域网连 MySQL / Redis
+
+2026-12-21 开放。三个条件缺一个就不通，照这个顺序排查：
+
+1. `.env` 里 `MYSQL_BIND_IP=0.0.0.0`、`REDIS_BIND_IP=0.0.0.0`，然后 `docker compose up -d mysql redis` 重建（只 reload 不换绑定）。WSL 内 `ss -lntp | grep -E ':(33060|6379)'` 应看到 `0.0.0.0` + `docker-proxy`。
+2. 宿主 portproxy：`<LAN_IP>:33060|6379 → <WSL 虚拟 IP>:同端口`。NAT 模式下 WSL 的 IP 每次重启可能变，所以靠 `scripts/wsl-lan-autostart.ps1` 登录时刷新。
+3. Defender 入站规则 `envs MySQL 33060` / `envs Redis 6379`——也由同一个脚本补齐。
+
+**从 Windows 本机用 `127.0.0.1` 测通了不能证明局域网通**：回环流量不过防火墙，portproxy 没建也能直连。验证要么换台设备，要么对本机的 LAN IP 发起握手：
+
+```powershell
+Test-NetConnection <LAN_IP> -Port 33060      # 看 TcpTestSucceeded
+```
+
+| 目标 | 地址 | 凭据 |
+|---|---|---|
+| MySQL | `<LAN_IP>:33060` | `root` / `$MYSQL_ROOT_PASSWORD`（2026-12-21 已从 `123456` 轮换，本机 IDE 和项目配置要跟着改） |
+| Redis | `<LAN_IP>:6379` | 密码 `$REDIS_PASSWORD`（`make redis-cli` 已自带 `-a`） |
+
+服务端 `skip_name_resolve=1`（镜像默认），主机名不参与账号匹配，从 `127.0.0.1` 连也命中 `root@%`——所以**没法给局域网单独配一个口令**，本机与局域网共用同一个 root。代价是这条子网上任何设备拿到 `.env` 里那个密码就能读写全部库；不想承担就只回退 `*_BIND_IP=127.0.0.1`，portproxy 留着不影响。
 
 ## Gitea 首次使用
 
@@ -101,19 +136,70 @@ ssh -T -p 2224 git@127.0.0.1     # 传了 key 应返回 "Welcome to GitLab, @roo
                                  # 本机实测就是这个——它同样说明 2224 到 git-shell 的路是通的
 ```
 
-镜像不是从 docker.io 直接拉的（本机直连不通，见「已知边界」），升级或换版本时先走镜像源再 retag：
+docker daemon 已经配了 registry mirror（`docker info --format '{{json .RegistryConfig.Mirrors}}'` 能看到 `https://docker.1ms.run`；原先的 `docker.m.daocloud.io` 因为 blob CDN TLS 握手超时已换掉），所以本仓库这些 docker.io 上的镜像**直接按原名拉就行，不用 retag**——2026-12-09 拉 `mysql:8.4`（47 秒）和 `redis:8.8-alpine` 都是这么走的。只有 ghcr/quay 这类非 docker.io 的镜像源不受 mirror 覆盖，才需要显式写全名前缀。
+
+## Nexus（Maven 私服）
+
+单容器、内嵌存储、无外置 DB。自带三类仓库，客户端只需要记住 group 入口：
+
+- `maven-public`（group）= `maven-central`（proxy，缓存外网）+ `maven-releases` / `maven-snapshots`（hosted，内部产物）
+- 拉依赖、发正式包、发快照包都走同一个地址 `http://<host>:8081/repository/maven-public/`
 
 ```bash
-docker pull docker.m.daocloud.io/gitlab/gitlab-ce:<新版本>-ce.0
-docker tag  docker.m.daocloud.io/gitlab/gitlab-ce:<新版本>-ce.0 gitlab/gitlab-ce:<新版本>-ce.0
+make up SVC=nexus          # 首启约 30~60 秒变 healthy
+make nexus-password        # 读首启 admin 随机密码（/nexus-data/admin.password，首次改密后文件被删）
 ```
+
+**必须先过首启向导，否则私服完全不可用**：实测在向导完成前，`/repository/maven-public/` 返回 401，用初始密码做 Basic Auth 访问 `/service/rest/v1/*` 也返回 401（只有首页 `/` 是 200）。这一步没有可靠的 REST 旁路，只能在浏览器里做。
+
+登录 `http://localhost:8081`（LAN：`http://<LAN_IP>:8081`）用 `admin` + `make nexus-password` 的密码，向导三步：改 admin 密码（改完记进笔记，`admin.password` 文件同时被删）→ **选 Allow anonymous access**（这样客户端拉依赖不用配账号）→ Docker realm 一步直接跳过。匿名只读开的是「拉依赖」；`deploy` 仍需账号，建议在 Nexus 里建一个带 `nx-deploy` 角色的专用用户，别用 admin。
+
+Maven 客户端 `~/.m2/settings.xml`（所有外网仓都被 mirror 到私服）：
+
+```xml
+<settings>
+  <mirrors>
+    <mirror>
+      <id>nexus</id>
+      <mirrorOf>*</mirrorOf>
+      <url>http://<LAN_IP>:8081/repository/maven-public/</url>
+    </mirror>
+  </mirrors>
+  <!-- 发布内部包时用：id 与 pom 里的 distributionManagement 对应 -->
+  <servers>
+    <server><id>nexus-releases</id><username>deploy</username><password>...</password></server>
+    <server><id>nexus-snapshots</id><username>deploy</username><password>...</password></server>
+  </servers>
+</settings>
+```
+
+项目 `pom.xml` 加 `distributionManagement`：
+
+```xml
+<distributionManagement>
+  <repository>
+    <id>nexus-releases</id>
+    <url>http://<LAN_IP>:8081/repository/maven-releases/</url>
+  </repository>
+  <snapshotRepository>
+    <id>nexus-snapshots</id>
+    <url>http://<LAN_IP>:8081/repository/maven-snapshots/</url>
+  </snapshotRepository>
+</distributionManagement>
+```
+
+- 内网 http 地址对 Maven 3.8.1+ 的 http 拦截是例外：用户自定义 mirror 覆盖默认的 `maven-default-http-blocker`，上面这段直接可用；要跨公网访问再考虑反代 TLS。
+- 缓存只会涨：Nexus 自带 cleanup policy / compact blobstore，长期跑要配。
+- 数据全在 `envs_nexus-data`（缓存 + 内部产物 + 账号/配置），`make reset SVC=nexus` 会整卷清空重建。
+- 局域网访问：`.env` 里 `NEXUS_BIND_IP=0.0.0.0`，宿主侧还要 8081 的 portproxy + Defender 规则，这两条由 `scripts/wsl-lan-autostart.ps1` 统一补（`$lanPorts` / `$fwNames` 已含 8081），用管理员 PowerShell 跑一次脚本即可。实测跑完 `http://<LAN_IP>:8081/` 直接 200。排查顺序：WSL 内 `ss -tlnp` 确认监听在 `0.0.0.0` → 宿主 `localhost:8081` 通**不能**证明 LAN 通（回环不过防火墙）→ 查 portproxy → 查防火墙规则。
 
 ## 配置改在哪里
 
 - **`.env`**：镜像版本、宿主端口、密码。改完 `make down && make up`。
-- **`conf/`**：`mysql/dev.cnf`、`redis/redis.conf`。
+- **`conf/`**：`mysql/dev.cnf`、`redis/redis.conf`。**注意 `dev.cnf` 实际是被 mysqld 忽略的**（9p 挂载 → world-writable），别改它指望生效；Redis 的 `requirepass` 也不在这里，在 compose 的 `command:` 里（密码不进仓库）。
 - **Gitea**：compose 里的 `GITEA__section__KEY` 会在**每次启动时**写进 `data/gitea-config/app.ini` 对应项，所以改 env 生效、不用进容器编辑文件；反过来，直接在容器里改 `app.ini` 会被下次启动的 env 覆盖掉。
 - **GitLab**：compose 里 `GITLAB_OMNIBUS_CONFIG` 那一段是**在每次 reconfigure 时被 `eval` 的 Ruby**（镜像 `/assets/gitlab.rb:35`），它**不会写进** `/etc/gitlab/gitlab.rb`——去那个文件里 grep 是找不到的。反过来，`/etc/gitlab/gitlab.rb` 在 named volume 里，容器重建/reconfigure 都不会重写它（实测 recreate 之后 mtime 停在首启那一刻），所以 `make sh SVC=gitlab` 手改是**留得住**的；而且它是在 env 之后加载的（`/assets/gitlab.rb:37` 的 `from_file`），同名键取消注释就是**文件赢**。基线改动还是写回 compose，别只留在容器里。生效方式分两种：改了 **compose/`.env`** 里的 `GITLAB_OMNIBUS_CONFIG` 必须 `docker compose up -d gitlab`（重建才换 environment，`make gitlab-reconfigure` 重读的是旧 env，等于白跑）；只改了**卷里的 `gitlab.rb`** 才用 `make gitlab-reconfigure`。
+- **Nexus**：没有挂 `conf/`，仓库/账号/清理策略全在 Web UI 里改，存在 `envs_nexus-data` 卷里，不进仓库。唯一的环境变量是 compose 里的 JVM 参数（`INSTALL4J_ADD_VM_PARAMS`，默认堆 2703m 已压到 1g），改了要 `docker compose up -d nexus` 重建。
 
 ## 常用命令
 
@@ -121,25 +207,29 @@ docker tag  docker.m.daocloud.io/gitlab/gitlab-ce:<新版本>-ce.0 gitlab/gitlab
 make logs SVC=gitea       # 跟某个服务日志
 make sh SVC=oracle        # 进容器 shell
 make mysql / psql / gitea-psql / redis-cli / sqlplus
+make nexus-password       # Nexus 首启 admin 随机密码
 make gitlab-status        # GitLab 内部服务是否全 run（比 docker ps 准）
 make gitlab-psql          # GitLab 自带 PG；gitlab-console / gitlab-reconfigure 同理
 make gitlab-backup        # gitlab-backup create，产物从 named volume 拷进 backup/
 make reset SVC=mysql      # 清空该服务数据重建（先打印将删除的内容并要求确认）
-                          # SVC=oracle 删的是 named volume envs_oracle-data，不是目录
-                          # SVC=gitlab 删的是 envs_gitlab-{config,logs,data} 三个卷
+                          # SVC=mysql|redis|oracle|gitlab|nexus 删的是 named volume
+                          #   envs_mysql-data / envs_redis-data / envs_oracle-data / envs_gitlab-{config,logs,data} / envs_nexus-data
+                          # 其余服务删 data/<SVC> 目录
 make backup               # pg_dump gitea 库 + 打包仓库/LFS 目录到 backup/
 ```
 
 ## 已知边界
 
-- 端口默认只绑 `127.0.0.1`。要让局域网其他设备访问，把 `.env` 里对应的 `*_BIND_IP` 改成 `0.0.0.0`——Redis 无密码，改之前先想清楚。
-- 实测资源：六个容器常驻内存约 2.7GB（Oracle 2.0GB、MySQL 0.45GB，其余各几十 MB），OrbStack 分配 8GB 有余量。磁盘开销约 11.7GB——镜像 8GB（Oracle 镜像解包 6.1GB）+ Oracle 卷 3.3GB + `./data` 0.34GB。
+- 端口默认只绑 `127.0.0.1`。要让局域网其他设备访问，把 `.env` 里对应的 `*_BIND_IP` 改成 `0.0.0.0`，再补 portproxy + Defender 规则（见「局域网连 MySQL / Redis」和「Nexus」）。目前 MySQL / Redis / GitLab / Nexus 已对局域网开放；**Redis 已加 `requirepass`、MySQL 已换强口令**，没有这两条不要放 0.0.0.0。
+- `conf/` 是通过 9p 挂进容器的，权限一律 0777，所以 **mysqld 会整份忽略 `conf/mysql/dev.cnf`**（world-writable 安全策略），Redis 不受影响是因为它的 `bind`/`appendonly` 确实在读。别把 MySQL 的参数期望放在那个文件里，见「当前状态」2026-12-21。
+- 实测资源（Apple Silicon + OrbStack 时期的数字，本机待重测）：六个容器常驻内存约 2.7GB（Oracle 2.0GB、MySQL 0.45GB，其余各几十 MB）。磁盘开销约 11.7GB——镜像 8GB（Oracle 镜像解包 6.1GB）+ Oracle 卷 3.3GB + `./data` 0.34GB。
 - Oracle：`.env` 里 tag 是 `23-slim-faststart`（跟内部版本号 23.26.x），产品实际是 **Oracle AI Database 26ai Free**；已验证镜像 `arch=arm64`，Apple Silicon 原生运行不走 Rosetta。许可仅限开发/测试，不能用于生产。要 11g/12c 那种老版本行为只能换 `platform: linux/amd64` 模拟。
 - `mysql:5.7` 官方没有 arm64 镜像；真有 5.7 需求只能 amd64 模拟，或换 MariaDB。
-- 数据在 bind mount 上，比 named volume 慢，换来的是能直接看、能一键删、备份就是打包目录。**但慢多少取决于宿主**：Mac/OrbStack 上是 virtiofs（可接受），这台 Windows 的 Docker Desktop 上实测是 **9p**——`/proc/mounts` 显示 `drvfs;path=C:\`，同 daemon 内 `dd bs=4k count=2000 conv=fsync`：**bind mount 9.4 MB/s vs named volume 537 MB/s，差 57 倍**。MySQL / 两个 Postgres / Gitea 现在都吃这个税，后续考虑把 `./data/*` 换成 named volume。
-- **Oracle 和 GitLab 是仅有的两个 named volume 例外，原因不同**：
-  - Oracle 是**功能问题**——镜像 `/opt/oracle/oradata/FREE/` 自带约 1.8GB 种子数据文件，bind mount 会把它们整个盖掉 → `ORA-00205` 控制文件找不到、容器反复重启；named volume 首次挂载时 Docker 会把镜像内容复制进卷。查看：`docker volume inspect envs_oracle-data`。
-  - GitLab 是**性能问题**——Gitaly 和内置 PG 全是 fsync 密集型（WAL 刷盘、pack 写入、`git gc`），在 9p 上会慢到不可用；GitLab 官方也明确反对给 Gitaly 用 NFS 类文件系统，而 9p 本质就是网络 FS。查看：`docker volume ls | grep gitlab`。
+- 剩下的 `./data`（postgres / gitea-db / gitea）还在 bind mount 上，比 named volume 慢，换来的是能直接看、能一键删、备份就是打包目录。**慢多少取决于宿主**：Mac/OrbStack 上是 virtiofs（可接受），本机 `/mnt/c` 实测是 **9p**（`/proc/mounts` 里 `drvfs;path=C:\`）——同 daemon 内 `dd bs=4k count=2000 conv=fsync`：**bind mount 9.4 MB/s vs named volume 537 MB/s，差 57 倍**。MySQL 已于 2026-12-09 迁进 named volume，要不要把这三个也迁过去还没拍板。
+- **MySQL / Redis / Oracle / GitLab / Nexus 五个走 named volume，原因分两类**：
+  - **性能**：MySQL（InnoDB 刷盘）、GitLab（Gitaly + 内置 PG 全是 fsync 密集，9p 上 `git push` 会卡到秒级，官方也反对给 Gitaly 用 NFS 类文件系统）、Redis（AOF `appendfsync` 默认 everysec，收益小，主要是让 fsync 密集型服务口径一致）、Nexus（仓库全是小文件读写，9p 上拉依赖会明显变慢）。查看：`docker volume ls | grep -E 'mysql|redis|gitlab|nexus'`。
+  - **功能**：Oracle——镜像 `/opt/oracle/oradata/FREE/` 自带约 1.8GB 种子数据文件，bind mount 的空目录会把它们整个盖掉 → `ORA-00205` 控制文件找不到、容器反复重启；named volume 首次挂载空卷时 Docker 会把镜像内容复制进卷。查看：`docker volume inspect envs_oracle-data`。
+- **宿主端口必须留在 49152 以下**。WSL 是 mirrored 网络，VM 和 Windows 共用一个端口空间，而 Windows 的 TCP 动态端口区是 49152–65535（`netsh int ipv4 show dynamicport tcp`）——落在里面的宿主端口会被任意出站连接抢先占走，`docker compose up` 报 `failed to bind host port 127.0.0.1:63790/tcp: address already in use`，且能不能起来看运气。`.env` 原先的 `REDIS_PORT=63790` 就是这么翻车的，已改回 6379。33060/54320/54330/15210 都在安全区。
 - 本机当前**直连 `registry-1.docker.io` 不通**（TLS 握手失败，`docker compose pull` 返回 Bad Gateway，需挂代理）。实测可达的替代源：`docker.m.daocloud.io`、`docker.gitea.com`、`container-registry.oracle.com`、`ghcr.io`。
 - Gitea 数据库 schema 升级**不可回滚**。要 `make pull` 升 Gitea 大版本，先 `make backup`。
 - GitLab 数据库 schema 同样**不可回滚**，而且跨 minor 只能逐级升（19.5 → 19.6 → …，不能跳），跨大版本要先升到位数的最新 patch。升前必做 `make gitlab-backup`。`.env` 里版本 pin 到 patch 就是这个原因。

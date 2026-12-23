@@ -21,7 +21,9 @@ services:
     ports:
       - "${MYSQL_BIND_IP}:${MYSQL_PORT}:3306"
     volumes:
-      - ./data/mysql:/var/lib/mysql
+      # named volume：本机 ./data 在 9p 上（4K+fsync 9.4MB/s vs 卷内 537MB/s），InnoDB 刷盘全走这里。
+      # 12-08 那套 Docker Desktop 的旧 datadir 原样留在 ./data/mysql，要捞数据就临时挂回去。
+      - mysql-data:/var/lib/mysql
       - ./conf/mysql/dev.cnf:/etc/mysql/conf.d/dev.cnf:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
@@ -84,9 +86,9 @@ services:
     ports:
       - "${ORACLE_BIND_IP}:${ORACLE_PORT}:1521"
     volumes:
-      # Oracle 是唯一用 named volume 的服务：首次挂载空卷时 Docker 会把镜像里的
-      # oradata 复制进卷，bind mount 没有这个机制，空目录直接盖掉种子数据文件，
-      # 实例挂载控制文件失败 → ORA-00205 反复重启。
+      # Oracle 用 named volume 是功能问题，不是性能问题：镜像 /opt/oracle/oradata 自带种子数据，
+      # bind mount 空目录会把它们整个盖掉，实例挂载控制文件失败 → ORA-00205 反复重启。
+      # named volume 首次挂载空卷时 Docker 会把镜像里的内容复制进卷。
       - oracle-data:/opt/oracle/oradata
     healthcheck:
       test: ["CMD", "healthcheck.sh"]
@@ -99,16 +101,19 @@ services:
     <<: *common
     image: redis:${REDIS_VERSION}
     container_name: envs-redis
-    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    # 密码用命令行参数注入而不是写进 redis.conf：conf/ 要入库，不能放明文密码
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD}"]
     environment:
       TZ: ${TZ}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
     ports:
       - "${REDIS_BIND_IP}:${REDIS_PORT}:6379"
     volumes:
-      - ./data/redis:/data
+      - redis-data:/data
       - ./conf/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # 加了 requirepass 后裸 redis-cli ping 会一直 NOAUTH → 容器永远 unhealthy
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -156,7 +161,7 @@ services:
   # Omnibus 单容器：PG/Redis/Nginx/Puma/Sidekiq/Gitaly 全在容器内跑（容器内 runit 监管），
   # 所以既不接 gitea-db 也不接 postgres/redis——接外部 PG 要改 gitlab.rb 的 db_settings
   # 并给 superuser + pg_trgm/btree_gist/amcheck 扩展，收益为零。
-  # 这是继 oracle 之后第二个"数据不在 ./data"的服务，原因见 volumes 注释。
+  # 数据同样不在 ./data，理由见下面 volumes 注释和 mysql 那条。
   gitlab:
     <<: *common
     # 覆盖锚点的 "no"：GitLab 要开机自启。用 unless-stopped 而不是 always——
@@ -188,10 +193,20 @@ services:
         puma['worker_processes'] = 1
         sidekiq['concurrency'] = 5
         prometheus_monitoring['enable'] = false
+        # Pages：与主站同一个 nginx 进程，只是 pages vhost 改听 8928（listen_port 取自 pages_external_url 的端口）。
+        # namespace_in_path 是官方 single-domain 模式，URL = http://<host>:8928/<namespace>/<project>，
+        # 不需要通配 DNS；默认的 <namespace>.<pages域名> 模式在裸 IP 下无法解析。
+        # 注意：官方要求 Pages 域名独立于 GitLab 主机（防 cookie 共享），这里同 IP 仅端口不同，属内网自用的取舍。
+        pages_external_url 'http://${GITLAB_DOMAIN}:${GITLAB_PAGES_PORT}'
+        gitlab_pages['namespace_in_path'] = true
+        # pages 守护进程回查项目配置走容器内 nginx，避免绕一圈 Windows portproxy
+        gitlab_pages['internal_gitlab_server'] = 'http://127.0.0.1:${GITLAB_HTTP_PORT}'
     ports:
       # external_url 端口 = 容器内 nginx 监听端口 = 宿主端口，三者必须一致，
       # 否则重定向和 Webhook 回调会指向错误地址
       - "${GITLAB_BIND_IP}:${GITLAB_HTTP_PORT}:${GITLAB_HTTP_PORT}"
+      # pages vhost 监听的端口（pages_external_url 的端口），与 GitLab 主站分开
+      - "${GITLAB_BIND_IP}:${GITLAB_PAGES_PORT}:${GITLAB_PAGES_PORT}"
       - "${GITLAB_BIND_IP}:${GITLAB_SSH_PORT}:22"
     volumes:
       # 全部 named volume，不放 ./data：实测本机 Windows 路径的 bind mount 走 9p，
@@ -210,15 +225,42 @@ services:
       retries: 5
       start_period: 300s
 
+  # Nexus Repository OSS 3：Maven 私服。单 Java 进程、内嵌存储、无外置 DB；自带三类仓库：
+  # maven-public（group，客户端唯一入口）= maven-central（proxy 缓存外网）+ maven-releases/maven-snapshots（hosted 内部产物）。
+  nexus:
+    <<: *common
+    image: sonatype/nexus3:${NEXUS_VERSION}
+    container_name: envs-nexus
+    mem_limit: ${NEXUS_MEM_LIMIT}
+    environment:
+      TZ: ${TZ}
+      # 镜像默认堆 2703m + direct 2703m，开发机用不着；压低后稳态约 1GB
+      INSTALL4J_ADD_VM_PARAMS: "-Xms512m -Xmx1024m -XX:MaxDirectMemorySize=512m"
+    ports:
+      - "${NEXUS_BIND_IP}:${NEXUS_PORT}:8081"
+    volumes:
+      # 仓库数据 + 内嵌 DB + blobstore 全在 /nexus-data，同样走 named volume（不碰 9p）
+      - nexus-data:/nexus-data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8081/service/rest/v1/status || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
 networks:
   envnet:
     driver: bridge
 
 volumes:
-  # 这两个的数据都不在 ./data，而在 Docker Desktop 的 ext4 卷里（原因见上面注释）
-  # docker volume ls 里叫 envs_oracle-data / envs_gitlab-*
+  # 这五个的数据不在 ./data，而在 daemon 的 ext4 卷里（本机 daemon 是 WSL Ubuntu 内的 docker-ce）。
+  # docker volume ls 里带 envs_ 前缀：envs_mysql-data / envs_redis-data / envs_oracle-data / envs_gitlab-* / envs_nexus-data
+  # 剩下的 postgres / gitea-db / gitea 仍是 ./data bind mount，要不要一起迁走待拍板。
+  mysql-data:
+  redis-data:
   oracle-data:
   gitlab-config:
   gitlab-logs:
   gitlab-data:
+  nexus-data:
 
