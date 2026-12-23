@@ -1,6 +1,6 @@
 # envs — 个人常用中间件开发环境
 
-MySQL / PostgreSQL / Oracle Free / Redis / Gitea / GitLab CE / Nexus（Maven 私服），一个 `docker-compose.yml` 管完。
+MySQL / PostgreSQL / Oracle Free / Redis / RocketMQ / Gitea / GitLab CE / Nexus（Maven 私服），一个 `docker-compose.yml` 管完。
 持久化数据默认落在 `./data/`（已 gitignore），配置和版本号集中在 `.env`。
 **例外：MySQL、Redis、Oracle、GitLab、Nexus 走 named volume，不在 `./data`**——理由见「已知边界」。
 
@@ -35,6 +35,10 @@ make gitea-admin          # 建 Gitea 管理员（首次必需，见下文）
 
 > 顺手挖出一个一直存在的坑：`conf/mysql/dev.cnf` **从来没生效过**——容器日志里 `mysql: [Warning] World-writable config file '/etc/mysql/conf.d/dev.cnf' is ignored.`。根因是 9p/drvfs 把挂载文件一律给成 0777，mysqld 见到 world-writable 的配置直接跳过。生效值确实是默认值而非配置值：`innodb_buffer_pool_size=134217728`（128M，不是 256M）、`time_zone=SYSTEM`（不是 `+08:00`）；`character_set_server=utf8mb4` 看着像生效，其实那是 8.0+ 的默认值。要真生效得走 compose 的 `command:` 参数，或把配置文件放进 named volume / 镜像而不是 `/mnt/c`。
 
+2026-11-23 换成非标准宿主端口（33060 / 54320 / 15210 / 63790 / 5888）、给 Redis 加上密码、关掉容器随 Docker 自启。四个库的凭据已用 `ALTER USER` 落库（数据保留，未 reset），新密码逐个真连验证过。
+
+2026-12-15 加进 RocketMQ 5.5.0（`apache/rocketmq`，原生 arm64），namesrv + broker 两容器、broker 内嵌 gRPC proxy。跑通过一次真实收发（quickstart 生产者 + 消费者，`SEND_OK` 后消费者收到 `Hello RocketMQ xxx`），宿主四个端口逐个探活过。
+
 ## 服务与连接串
 
 | 服务 | 容器 | 地址 | 账号 |
@@ -44,15 +48,28 @@ make gitea-admin          # 建 Gitea 管理员（首次必需，见下文）
 | PostgreSQL（Gitea 专用） | `envs-gitea-db` | `127.0.0.1:5433` | `gitea` / `$GITEA_DB_PASSWORD` |
 | Oracle 26ai Free | `envs-oracle` | `127.0.0.1:1521` | 见下；**数据在 named volume `envs_oracle-data`，不在 `./data`** |
 | Redis | `envs-redis` | `127.0.0.1:6379`（LAN：`<LAN_IP>:6379`） | `requirepass` = `$REDIS_PASSWORD`（`make redis-cli` 已自带 `-a`）；**数据（AOF）在 named volume `envs_redis-data`，不在 `./data`** |
+| RocketMQ NameServer | `envs-rocketmq-namesrv` | `127.0.0.1:9876` | 无认证 |
+| RocketMQ Broker / Proxy | `envs-rocketmq-broker` | remoting `127.0.0.1:10911`（VIP `10909`）· gRPC `127.0.0.1:8081` | 无认证 |
 | Gitea | `envs-gitea` | http://localhost:5888 | `$GITEA_ADMIN_USER` |
 | GitLab CE | `envs-gitlab` | http://localhost:8929 | `root` / `$GITLAB_ROOT_PASSWORD`；SSH 走 2224；**数据在 named volume `envs_gitlab-{config,logs,data}`，不在 `./data`** |
 | Nexus（Maven 私服） | `envs-nexus` | http://localhost:8081（LAN：`http://<LAN_IP>:8081`） | `admin` / 首启随机密码（`make nexus-password`）；**数据在 named volume `envs_nexus-data`，不在 `./data`** |
 
 ```
 # Oracle：容器自带两个 PDB 概念，业务默认连 FREEPDB1
-sys / $ORACLE_PASSWORD      @//localhost:1521/FREE   (as sysdba)
-system / $ORACLE_PASSWORD   @//localhost:1521/FREEPDB1
+sys / $ORACLE_PASSWORD      @//localhost:15210/FREE   (as sysdba)
+system / $ORACLE_PASSWORD   @//localhost:15210/FREEPDB1
 ```
+
+```properties
+# RocketMQ 4.x 协议 / rocketmq-spring-boot-starter（走 namesrv 发现 broker）
+name-server=127.0.0.1:9876
+# RocketMQ 5.x gRPC SDK（rocketmq-client-java，直连内嵌 proxy，不需要 namesrv）
+endpoint=127.0.0.1:8081
+```
+
+宿主端口除 RocketMQ 外都是非标准的 3xxxx/5xxxx/6xxxx/15xxx，容器内端口不变（3306 / 5432 / 1521 / 6379），所以 `make mysql`、`make psql` 这类进容器的命令不用改。
+
+**RocketMQ 是这套端口约定的唯一例外**：broker 上报给 namesrv 的地址是 `brokerIP1:listenPort`（见 `conf/rocketmq/broker.conf`），客户端拿到的就是这个地址、不经过 docker 的端口映射，所以宿主端口必须和容器内端口写成一样（9876 / 10911 / 10909 / 8081 全 1:1）。想改数值就得同时改 `listenPort` 和三个映射，VIP 通道还固定是 `listenPort-2`，收益不大。
 
 Gitea 用的是**独立的 Postgres 容器**（`gitea-db`），和你自己项目用的 `postgres` 完全隔离：独立进程、独立数据目录 `data/gitea-db`、独立宿主端口 5433。升级或迁移 Gitea 时只需要 dump 这一个库。
 
@@ -195,8 +212,9 @@ Maven 客户端 `~/.m2/settings.xml`（所有外网仓都被 mirror 到私服）
 
 ## 配置改在哪里
 
-- **`.env`**：镜像版本、宿主端口、密码。改完 `make down && make up`。
-- **`conf/`**：`mysql/dev.cnf`、`redis/redis.conf`。**注意 `dev.cnf` 实际是被 mysqld 忽略的**（9p 挂载 → world-writable），别改它指望生效；Redis 的 `requirepass` 也不在这里，在 compose 的 `command:` 里（密码不进仓库）。
+- **`.env`**：镜像版本、宿主端口、密码。改端口 `make up` 重建容器即可；**改密码只改这里不生效**，已初始化的库要进容器 `ALTER USER`（或 `make reset` 清空重来，会删数据）。
+- **`conf/`**：`mysql/dev.cnf`、`redis/redis.conf`、`rocketmq/broker.conf`。**注意 `dev.cnf` 实际是被 mysqld 忽略的**（9p 挂载 → world-writable），别改它指望生效。Redis 的密码**不写在 `redis.conf` 里**（那文件入库），由 compose 用 `--requirepass` 从 `.env` 传进去。
+- **RocketMQ**：`conf/rocketmq/broker.conf` 改完 `make restart SVC=rocketmq-broker` 生效（集群名、`brokerIP1`、`listenPort` 都在这里）。JVM 堆不在配置文件里，是 compose 的 `HEAP_OPTS` 环境变量（镜像原生支持，不覆盖就是 namesrv 1g + broker 2g）。
 - **Gitea**：compose 里的 `GITEA__section__KEY` 会在**每次启动时**写进 `data/gitea-config/app.ini` 对应项，所以改 env 生效、不用进容器编辑文件；反过来，直接在容器里改 `app.ini` 会被下次启动的 env 覆盖掉。
 - **GitLab**：compose 里 `GITLAB_OMNIBUS_CONFIG` 那一段是**在每次 reconfigure 时被 `eval` 的 Ruby**（镜像 `/assets/gitlab.rb:35`），它**不会写进** `/etc/gitlab/gitlab.rb`——去那个文件里 grep 是找不到的。反过来，`/etc/gitlab/gitlab.rb` 在 named volume 里，容器重建/reconfigure 都不会重写它（实测 recreate 之后 mtime 停在首启那一刻），所以 `make sh SVC=gitlab` 手改是**留得住**的；而且它是在 env 之后加载的（`/assets/gitlab.rb:37` 的 `from_file`），同名键取消注释就是**文件赢**。基线改动还是写回 compose，别只留在容器里。生效方式分两种：改了 **compose/`.env`** 里的 `GITLAB_OMNIBUS_CONFIG` 必须 `docker compose up -d gitlab`（重建才换 environment，`make gitlab-reconfigure` 重读的是旧 env，等于白跑）；只改了**卷里的 `gitlab.rb`** 才用 `make gitlab-reconfigure`。
 - **Nexus**：没有挂 `conf/`，仓库/账号/清理策略全在 Web UI 里改，存在 `envs_nexus-data` 卷里，不进仓库。唯一的环境变量是 compose 里的 JVM 参数（`INSTALL4J_ADD_VM_PARAMS`，默认堆 2703m 已压到 1g），改了要 `docker compose up -d nexus` 重建。
@@ -207,6 +225,9 @@ Maven 客户端 `~/.m2/settings.xml`（所有外网仓都被 mirror 到私服）
 make logs SVC=gitea       # 跟某个服务日志
 make sh SVC=oracle        # 进容器 shell
 make mysql / psql / gitea-psql / redis-cli / sqlplus
+make mqadmin ARGS="clusterList"                    # RocketMQ 管理工具（地址走容器里的 NAMESRV_ADDR）
+make mqadmin ARGS="topicList"
+make mqadmin ARGS="updatetopic -t MyTopic -c DefaultCluster -w 4 -r 4"   # 显式建主题（broker 已开自动建主题，不建也能发）
 make nexus-password       # Nexus 首启 admin 随机密码
 make gitlab-status        # GitLab 内部服务是否全 run（比 docker ps 准）
 make gitlab-psql          # GitLab 自带 PG；gitlab-console / gitlab-reconfigure 同理
@@ -220,10 +241,15 @@ make backup               # pg_dump gitea 库 + 打包仓库/LFS 目录到 backu
 
 ## 已知边界
 
-- 端口默认只绑 `127.0.0.1`。要让局域网其他设备访问，把 `.env` 里对应的 `*_BIND_IP` 改成 `0.0.0.0`，再补 portproxy + Defender 规则（见「局域网连 MySQL / Redis」和「Nexus」）。目前 MySQL / Redis / GitLab / Nexus 已对局域网开放；**Redis 已加 `requirepass`、MySQL 已换强口令**，没有这两条不要放 0.0.0.0。
+- 端口默认只绑 `127.0.0.1`。要让局域网其他设备访问，把 `.env` 里对应的 `*_BIND_IP` 改成 `0.0.0.0`，再补 portproxy + Defender 规则（见「局域网连 MySQL / Redis」和「Nexus」）。目前 MySQL / Redis / GitLab / Nexus 已对局域网开放；**Redis 已加 `requirepass`、MySQL 已换强口令**，`123456` 这种强度扛不住同网段嗅探，没这两条不要放 0.0.0.0。
 - `conf/` 是通过 9p 挂进容器的，权限一律 0777，所以 **mysqld 会整份忽略 `conf/mysql/dev.cnf`**（world-writable 安全策略），Redis 不受影响是因为它的 `bind`/`appendonly` 确实在读。别把 MySQL 的参数期望放在那个文件里，见「当前状态」2026-12-21。
-- 实测资源（Apple Silicon + OrbStack 时期的数字，本机待重测）：六个容器常驻内存约 2.7GB（Oracle 2.0GB、MySQL 0.45GB，其余各几十 MB）。磁盘开销约 11.7GB——镜像 8GB（Oracle 镜像解包 6.1GB）+ Oracle 卷 3.3GB + `./data` 0.34GB。
+- 实测资源（Apple Silicon + OrbStack 时期的数字，本机待重测）：六个容器常驻内存约 2.7GB（Oracle 2.0GB、MySQL 0.45GB，其余各几十 MB）。磁盘开销约 11.7GB——镜像 8GB（Oracle 镜像解包 6.1GB）+ Oracle 卷 3.3GB + `./data` 0.34GB。RocketMQ 那边另算：`HEAP_OPTS` 压到总堆 ~768M 后 broker 0.78GB + namesrv 0.22GB，镜像约 0.6GB。
+- **Nexus 和 RocketMQ proxy 抢同一个宿主端口 8081**（`NEXUS_PORT` / `ROCKETMQ_PROXY_GRPC_PORT` 默认值相同）。两个服务同机同起时后起的那个会报 `address already in use`；RocketMQ 的宿主端口受 `brokerIP1:listenPort` 约束不便改，要同跑建议换 Nexus 的。
+- **RocketMQ 的 `brokerIP1` 写死 `127.0.0.1`，只服务宿主机上的应用**：客户端是从 namesrv 拿这个地址直连 broker 的，所以跑在 `envnet` 里的容器化消费者会连到自己容器的回环。真需要容器互连，把 `brokerIP1` 换成 `rocketmq-broker`（容器内客户端也就不能再用宿主 10911 那套端口了）。局域网访问同理要改成宿主实际 IP。
+- RocketMQ 无认证（开源版默认不开 ACL），且 `autoCreateTopicEnable=true` 方便开发——生产不是这么配的，别把这套直接搬上去。
+- proxy 只映射了 gRPC 的 `8081`，`8080`（proxy 的 HTTP/remoting 入口）没映射：宿主要么直连 remoting `10911`，要么走 gRPC。HA 端口 `10912` 单机用不上，也没映射。
 - Oracle：`.env` 里 tag 是 `23-slim-faststart`（跟内部版本号 23.26.x），产品实际是 **Oracle AI Database 26ai Free**；已验证镜像 `arch=arm64`，Apple Silicon 原生运行不走 Rosetta。许可仅限开发/测试，不能用于生产。要 11g/12c 那种老版本行为只能换 `platform: linux/amd64` 模拟。
+- `apache/rocketmq:5.5.0` 同样已验证 `arch=arm64` 原生。
 - `mysql:5.7` 官方没有 arm64 镜像；真有 5.7 需求只能 amd64 模拟，或换 MariaDB。
 - 剩下的 `./data`（postgres / gitea-db / gitea）还在 bind mount 上，比 named volume 慢，换来的是能直接看、能一键删、备份就是打包目录。**慢多少取决于宿主**：Mac/OrbStack 上是 virtiofs（可接受），本机 `/mnt/c` 实测是 **9p**（`/proc/mounts` 里 `drvfs;path=C:\`）——同 daemon 内 `dd bs=4k count=2000 conv=fsync`：**bind mount 9.4 MB/s vs named volume 537 MB/s，差 57 倍**。MySQL 已于 2026-12-09 迁进 named volume，要不要把这三个也迁过去还没拍板。
 - **MySQL / Redis / Oracle / GitLab / Nexus 五个走 named volume，原因分两类**：

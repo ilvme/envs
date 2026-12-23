@@ -2,12 +2,13 @@
 DC := docker compose
 -include .env
 
-.PHONY: help up down stop restart pull ps logs sh mysql psql gitea-psql redis-cli sqlplus gitea-admin nexus-password gitlab-status gitlab-reconfigure gitlab-psql gitlab-console gitlab-backup reset backup
+.PHONY: help up down stop restart pull ps logs sh mysql psql gitea-psql redis-cli sqlplus gitea-admin mqadmin nexus-password gitlab-status gitlab-reconfigure gitlab-psql gitlab-console gitlab-backup reset backup
 
 help: ## 列出可用命令
 	@grep -hE '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-18s %s\n", $$1, $$2}'
 	@echo ''
-	@echo '  变量: SVC=<服务名>  可选 mysql|postgres|gitea-db|oracle|redis|gitea|gitlab|nexus'
+	@echo '  变量: SVC=<服务名>  可选 mysql|postgres|gitea-db|oracle|redis|gitea|gitlab|nexus|rocketmq-namesrv|rocketmq-broker'
+	@echo '        ARGS=<参数>   仅 mqadmin 用，如 make mqadmin ARGS="clusterList"'
 
 up: ## 启动全部服务，或 make up SVC=gitea 只起一个（含依赖）
 	$(DC) up -d $(SVC)
@@ -42,8 +43,8 @@ psql: ## 开发库 Postgres 命令行
 gitea-psql: ## Gitea 专用库命令行
 	$(DC) exec gitea-db psql -U '$(GITEA_DB_USER)' -d '$(GITEA_DB_NAME)'
 
-redis-cli: ## Redis 命令行（带 requirepass）
-	$(DC) exec redis redis-cli -a '$(REDIS_PASSWORD)'
+redis-cli: ## Redis 命令行（自动带 requirepass）
+	$(DC) exec redis redis-cli --no-auth-warning -a '$(REDIS_PASSWORD)'
 
 sqlplus: ## Oracle sqlplus（system 账号，连 FREEPDB1）
 	$(DC) exec oracle sqlplus -s 'system/$(ORACLE_PASSWORD)@//localhost:1521/FREEPDB1'
@@ -54,6 +55,10 @@ gitea-admin: ## 创建 Gitea 管理员账号（幂等，已存在则报错跳过
 		--password '$(GITEA_ADMIN_PASSWORD)' \
 		--email '$(GITEA_ADMIN_EMAIL)' \
 		--admin --must-change-password=false || echo '账号可能已存在，跳过'
+
+mqadmin: ## RocketMQ 管理工具，make mqadmin ARGS="clusterList"
+	@# 地址来自容器里的 NAMESRV_ADDR，-n 只能跟在子命令后面，所以这里不传
+	$(DC) exec rocketmq-broker sh mqadmin $(ARGS)
 
 nexus-password: ## 打印 Nexus 首启 admin 随机密码（首次登录改密后该文件会被删）
 	@$(DC) exec nexus cat /nexus-data/admin.password 2>/dev/null || echo 'admin.password 不存在（多半已经初始化改过密码）'; echo

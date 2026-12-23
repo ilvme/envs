@@ -101,7 +101,8 @@ services:
     <<: *common
     image: redis:${REDIS_VERSION}
     container_name: envs-redis
-    # 密码用命令行参数注入而不是写进 redis.conf：conf/ 要入库，不能放明文密码
+    # 密码只放 .env，不写进 redis.conf（那个文件要入库）；命令行参数优先级高于配置文件。
+    # 这里用 compose 变量插值直接进 argv，不用套一层 sh -c。
     command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD}"]
     environment:
       TZ: ${TZ}
@@ -113,7 +114,7 @@ services:
       - ./conf/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     healthcheck:
       # 加了 requirepass 后裸 redis-cli ping 会一直 NOAUTH → 容器永远 unhealthy
-      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -247,6 +248,62 @@ services:
       timeout: 10s
       retries: 10
       start_period: 120s
+
+  # RocketMQ 5.x：namesrv 负责路由，broker 用 --enable-proxy 内嵌 gRPC 代理，省掉第三个容器。
+  # 默认堆是 namesrv 1g + broker 2g（且 -XX:+AlwaysPreTouch 会真提交），开发用不着，
+  # 用镜像支持的 HEAP_OPTS 压到 ~768M 总堆（实测内存见 README 已知边界）。
+  rocketmq-namesrv:
+    <<: *common
+    image: apache/rocketmq:${ROCKETMQ_VERSION}
+    container_name: envs-rocketmq-namesrv
+    # 镜像 entrypoint 认第一个参数或 NODE_ROLE，命中后转 exec ./mqnamesrv（WORKDIR 就是 bin）
+    command: ["nameserver"]
+    environment:
+      TZ: ${TZ}
+      HEAP_OPTS: "-Xms256m -Xmx256m -Xmn128m"
+    ports:
+      - "${ROCKETMQ_BIND_IP}:${ROCKETMQ_NAMESRV_PORT}:9876"
+    volumes:
+      - ./data/rocketmq-namesrv/logs:/home/rocketmq/logs
+    healthcheck:
+      # 镜像里没有 nc/netstat/ss，只有 bash 的 /dev/tcp 可用（CMD-SHELL 走 dash 不认，所以显式 bash）
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/9876"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  rocketmq-broker:
+    <<: *common
+    image: apache/rocketmq:${ROCKETMQ_VERSION}
+    container_name: envs-rocketmq-broker
+    depends_on:
+      rocketmq-namesrv:
+        condition: service_healthy
+    command: ["broker", "--enable-proxy", "-c", "/opt/rocketmq/broker.conf"]
+    environment:
+      TZ: ${TZ}
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      HEAP_OPTS: "-Xms512m -Xmx512m -Xmn256m -XX:MaxDirectMemorySize=256m"
+    ports:
+      # 右边容器端口 = broker.conf 的 listenPort(10911) / VIP(10911-2) / proxy gRPC(8081)。
+      # broker 上报给 namesrv 的是 brokerIP1:listenPort，不受端口映射影响，所以这四个宿主端口
+      # 必须和容器内一致（1:1），别套本仓库其他服务的 3xxxx/5xxxx 偏移约定。
+      # proxy 的 8080（HTTP/remoting 转发）没映射：宿主客户端要么直连 10911，要么走 gRPC 8081。
+      # 这个 8081 和上面的 nexus 抢同一个宿主端口，两个服务要同跑必须给其中一个换端口。
+      - "${ROCKETMQ_BIND_IP}:${ROCKETMQ_BROKER_PORT}:10911"
+      - "${ROCKETMQ_BIND_IP}:${ROCKETMQ_VIP_PORT}:10909"
+      - "${ROCKETMQ_BIND_IP}:${ROCKETMQ_PROXY_GRPC_PORT}:8081"
+    volumes:
+      - ./conf/rocketmq/broker.conf:/opt/rocketmq/broker.conf:ro
+      - ./data/rocketmq-broker/store:/home/rocketmq/store
+      - ./data/rocketmq-broker/logs:/home/rocketmq/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/10911"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
 networks:
   envnet:
