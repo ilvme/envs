@@ -39,6 +39,8 @@ make gitea-admin          # 建 Gitea 管理员（首次必需，见下文）
 
 2026-12-15 加进 RocketMQ 5.5.0（`apache/rocketmq`，原生 arm64），namesrv + broker 两容器、broker 内嵌 gRPC proxy。跑通过一次真实收发（quickstart 生产者 + 消费者，`SEND_OK` 后消费者收到 `Hello RocketMQ xxx`），宿主四个端口逐个探活过。
 
+2026-12-23 与远端合并（RocketMQ 那三个提交是在另一台机器上做的，和本地的 GitLab/Nexus 改动分叉）。冲突处置记在合并提交里；两边都保留之后有两个坑：`ROCKETMQ_PROXY_GRPC_PORT` 与 `NEXUS_PORT` 默认都是 8081（同机不能并起），以及远端的 redis/mysql 还挂在 `./data`、本机已迁 named volume——**另一台机器拉这个合并后直接 `make up` 会起成空库**，原数据没删，只是不再挂载，要先 `cp` 进卷。另外顺手订正：连接串表里 Postgres/gitea-db/Oracle 的宿主端口按 `.env` 改成 54320/54330/15210——此前写的 5432/5433/1521 是迁移前的旧值，而同文档上面「当前状态」2026-11-23 那条和下面的 Oracle 连接串一直是 54320/15210，表格自相矛盾。
+
 ## 服务与连接串
 
 下文所有 `<LAN_IP>` 都是宿主的局域网地址，真实值只写在 `.env` 的 `LAN_IP`（仓库是公开的，内网地址不入库）；`scripts/wsl-lan-autostart.ps1` 建 portproxy 时也是从这里读。端口以各自机器的 `.env` 为准——下表是本机（Windows）的值，`.env.example` 里 Postgres/Oracle 的默认端口是 54320/15210。
@@ -46,9 +48,9 @@ make gitea-admin          # 建 Gitea 管理员（首次必需，见下文）
 | 服务 | 容器 | 地址 | 账号 |
 |---|---|---|---|
 | MySQL | `envs-mysql` | `127.0.0.1:33060`（LAN：`<LAN_IP>:33060`） | `root` / `$MYSQL_ROOT_PASSWORD`，业务库 `dev`；**数据在 named volume `envs_mysql-data`，不在 `./data`** |
-| PostgreSQL | `envs-postgres` | `127.0.0.1:5432` | `postgres` / `$POSTGRES_PASSWORD`，库 `dev` |
-| PostgreSQL（Gitea 专用） | `envs-gitea-db` | `127.0.0.1:5433` | `gitea` / `$GITEA_DB_PASSWORD` |
-| Oracle 26ai Free | `envs-oracle` | `127.0.0.1:1521` | 见下；**数据在 named volume `envs_oracle-data`，不在 `./data`** |
+| PostgreSQL | `envs-postgres` | `127.0.0.1:54320` | `postgres` / `$POSTGRES_PASSWORD`，库 `dev` |
+| PostgreSQL（Gitea 专用） | `envs-gitea-db` | `127.0.0.1:54330` | `gitea` / `$GITEA_DB_PASSWORD` |
+| Oracle 26ai Free | `envs-oracle` | `127.0.0.1:15210` | 见下；**数据在 named volume `envs_oracle-data`，不在 `./data`** |
 | Redis | `envs-redis` | `127.0.0.1:6379`（LAN：`<LAN_IP>:6379`） | `requirepass` = `$REDIS_PASSWORD`（`make redis-cli` 已自带 `-a`）；**数据（AOF）在 named volume `envs_redis-data`，不在 `./data`** |
 | RocketMQ NameServer | `envs-rocketmq-namesrv` | `127.0.0.1:9876` | 无认证 |
 | RocketMQ Broker / Proxy | `envs-rocketmq-broker` | remoting `127.0.0.1:10911`（VIP `10909`）· gRPC `127.0.0.1:8081` | 无认证 |
@@ -73,7 +75,7 @@ endpoint=127.0.0.1:8081
 
 **RocketMQ 是这套端口约定的唯一例外**：broker 上报给 namesrv 的地址是 `brokerIP1:listenPort`（见 `conf/rocketmq/broker.conf`），客户端拿到的就是这个地址、不经过 docker 的端口映射，所以宿主端口必须和容器内端口写成一样（9876 / 10911 / 10909 / 8081 全 1:1）。想改数值就得同时改 `listenPort` 和三个映射，VIP 通道还固定是 `listenPort-2`，收益不大。
 
-Gitea 用的是**独立的 Postgres 容器**（`gitea-db`），和你自己项目用的 `postgres` 完全隔离：独立进程、独立数据目录 `data/gitea-db`、独立宿主端口 5433。升级或迁移 Gitea 时只需要 dump 这一个库。
+Gitea 用的是**独立的 Postgres 容器**（`gitea-db`），和你自己项目用的 `postgres` 完全隔离：独立进程、独立数据目录 `data/gitea-db`、独立宿主端口 54330。升级或迁移 Gitea 时只需要 dump 这一个库。
 
 ### 局域网连 MySQL / Redis
 
