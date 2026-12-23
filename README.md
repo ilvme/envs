@@ -41,6 +41,8 @@ make gitea-admin          # 建 Gitea 管理员（首次必需，见下文）
 
 ## 服务与连接串
 
+下文所有 `<LAN_IP>` 都是宿主的局域网地址，真实值只写在 `.env` 的 `LAN_IP`（仓库是公开的，内网地址不入库）；`scripts/wsl-lan-autostart.ps1` 建 portproxy 时也是从这里读。端口以各自机器的 `.env` 为准——下表是本机（Windows）的值，`.env.example` 里 Postgres/Oracle 的默认端口是 54320/15210。
+
 | 服务 | 容器 | 地址 | 账号 |
 |---|---|---|---|
 | MySQL | `envs-mysql` | `127.0.0.1:33060`（LAN：`<LAN_IP>:33060`） | `root` / `$MYSQL_ROOT_PASSWORD`，业务库 `dev`；**数据在 named volume `envs_mysql-data`，不在 `./data`** |

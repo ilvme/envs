@@ -9,7 +9,11 @@ $distro   = 'Ubuntu'
 $repoWin  = 'C:\Users\kangjia\Documents\code\envs'
 $repoWsl  = '/mnt/c/Users/kangjia/Documents/code/envs'
 $services = 'mysql redis gitlab nexus'
-$hostIp   = '<LAN_IP>'        # 宿主 LAN IP（公司 Wi-Fi 按 MAC 固定分配）
+$hostIp   = $null                 # 宿主 LAN IP：仓库是公开的，内网地址不入库，从 gitignored 的 .env 读
+$envFile  = Join-Path $repoWin '.env'
+$ipMatch  = Select-String -Path $envFile -Pattern '^\s*LAN_IP\s*=\s*(\S+)' | Select-Object -First 1
+if (-not $ipMatch) { throw "$envFile 里没有 LAN_IP，portproxy 不知道要监听哪个宿主地址" }
+$hostIp   = $ipMatch.Matches[0].Groups[1].Value
 $lanPorts = @(8929, 8928, 2224, 8081, 33060, 6379)     # LAN 侧暴露端口，与 compose 发布端口一致（8928 = GitLab Pages，8081 = Nexus）
 # 沿用手工建规则时的命名，脚本只补缺失的，不重复建
 $fwNames  = @{ 8929 = 'envs GitLab 8929'; 8928 = 'envs GitLab Pages 8928'; 2224 = 'envs GitLab 2224'; 8081 = 'envs Nexus 8081';
